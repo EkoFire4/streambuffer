@@ -39,8 +39,8 @@ async def upstream_stream(client, url):
                 if not location or hop == 5:
                     raise HTTPException(502, "Invalid redirect or redirect limit exceeded")
                 target = urljoin(url, location)
-                if parsed.scheme == "https" and urlsplit(target).scheme != "https":
-                    raise HTTPException(502, "HTTPS downgrade blocked")
+                if parsed.scheme == "https" and urlsplit(target).scheme != "https" and os.getenv("ALLOW_HTTP_REDIRECTS", "false").lower() != "true":
+                    raise HTTPException(502, "HTTPS downgrade blocked. Enable ALLOW_HTTP_REDIRECTS only if you accept unencrypted upstream traffic.")
                 url = target
                 continue
             yield response
