@@ -3,6 +3,7 @@ import os
 import secrets
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import resource
 from collections import deque
 from urllib.parse import quote, urlsplit, urljoin
@@ -15,8 +16,32 @@ import httpx
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import StreamingResponse, PlainTextResponse, HTMLResponse
 
+class TimedStreamingResponse(StreamingResponse):
+    async def stream_response(self, send):
+        async def timed_send(message):
+            await asyncio.wait_for(send(message), timeout=15)
+        try:
+            await super().stream_response(timed_send)
+        except TimeoutError:
+            metrics["end_reason"] = "Downstream send timed out"
+            raise
+        finally:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close:
+                await close()
+
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 lock = asyncio.Lock()
+provider_cooldown_until = 0.0
+
+def retry_delay(value, minimum):
+    try:
+        return max(minimum, float(int(value)))
+    except (ValueError, TypeError):
+        try:
+            return max(minimum, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return minimum
 metrics = {"active": False}
 usage = {"day": "", "month": "", "daily_bytes": 0, "monthly_bytes": 0}
 def usage_snapshot():
@@ -86,7 +111,7 @@ async def health():
 
 @app.get("/")
 async def home():
-    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer <small>1.5.0-dev</small></h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 30 seconds or 16 MiB, not playback.</p><h3>Find a channel</h3><input id="query" placeholder="Channel name"><button id="search">Search channels</button><div id="matches" role="status"></div><label for="entry">Entry number</label><input id="entry" type="number" min="1" max="30000" value="1"><button id="sample">Test selected stream</button><pre id="sampleResult" role="status"></pre><h2>Browser playback test</h2><p>Experimental native MPEG-TS playback. Select a channel above. Stops after 60 seconds or 100 MB. Some browsers, including Safari, may require HLS instead.</p><video id="player" controls playsinline preload="none" style="width:100%;background:black"></video><button id="playTest">Play selected channel</button><button id="stopTest">Stop playback</button><pre id="playerStatus" role="status"></pre><h2>Live buffer monitor</h2><canvas id="bufferChart" width="560" height="140" style="width:100%;background:#172630" aria-label="Recent buffer occupancy graph"></canvas><p>Start playback in your IPTV player first. Monitoring does not open another stream.</p><button id="monitor">Start monitoring</button><pre id="live" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?["Data received: "+(v.bytes_received/1048576).toFixed(2)+" MiB","Duration: "+v.sample_seconds+" s","Incoming throughput: "+v.average_mbps+" Mbps","MPEG-TS detected: "+(v.mpeg_ts_detected?"Yes":"No"),"First data: "+(v.first_data_seconds??"Not received")+" s","Longest observed gap: "+v.longest_data_gap_seconds+" s","Gaps of at least one second: "+v.gaps_over_one_second,"Sample ended: "+v.end_reason,"Playback not tested"].join(String.fromCharCode(10)):v.detail}catch(e){d.textContent="Connection failed"}};document.getElementById("search").onclick=async()=>{const d=document.getElementById("matches");d.textContent="Searching...";try{const res=await fetch("/channel-search?q="+encodeURIComponent(document.getElementById("query").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent="";if(!res.ok){d.textContent=v.detail;return}if(!v.items.length){d.textContent="No matches";return}for(const item of v.items){const b=document.createElement("button");b.textContent=item.entry+" — "+item.name;b.style.display="block";b.onclick=()=>{document.getElementById("entry").value=item.entry;document.getElementById("sampleResult").textContent="Selected: "+item.name};d.appendChild(b)}}catch(e){d.textContent="Search failed"}};const video=document.getElementById("player"),ps=document.getElementById("playerStatus");let playTimer=null,playGeneration=0;function stopVideo(message){playGeneration++;clearTimeout(playTimer);video.pause();video.removeAttribute("src");video.load();ps.textContent=message}document.getElementById("stopTest").onclick=()=>stopVideo("Stopped");document.getElementById("playTest").onclick=async()=>{stopVideo("Preparing playback...");const generation=playGeneration;try{const res=await fetch("/browser-ticket?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();if(generation!==playGeneration)return;if(!res.ok){ps.textContent=v.detail;return}video.src="/browser-stream?ticket="+encodeURIComponent(v.ticket);playTimer=setTimeout(()=>stopVideo("60-second test finished"),60000);await video.play()}catch(e){if(generation===playGeneration)stopVideo("Native MPEG-TS playback failed or is unsupported. HLS conversion may be needed.")}};video.addEventListener("playing",()=>{ps.textContent="Playing"});video.addEventListener("waiting",()=>{if(video.hasAttribute("src"))ps.textContent="Buffering..."});video.addEventListener("error",()=>{if(video.hasAttribute("src"))stopVideo("Playback failed: browser format or stream error")});const history=[];function drawBuffer(v){const c=document.getElementById("bufferChart"),ctx=c.getContext("2d");history.push(Math.max(0,Math.min(48,(v.buffer_bytes??0)/1048576)));if(history.length>60)history.shift();ctx.clearRect(0,0,c.width,c.height);ctx.strokeStyle="#8ce0ca";ctx.lineWidth=2;ctx.beginPath();history.forEach((n,i)=>{const x=i*c.width/59,y=c.height-10-n*(c.height-20)/48;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.fillStyle="#eef4f8";ctx.fillText("Queue occupancy (0–48 MiB)",8,14)}let monitorTimer=null;const mb=document.getElementById("monitor");mb.onclick=()=>{if(monitorTimer!==null){clearInterval(monitorTimer);monitorTimer=null;mb.textContent="Start monitoring";return}let busy=false;const poll=async()=>{if(busy)return;busy=true;try{const res=await fetch("/live-metrics",{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();if(res.ok)drawBuffer(v);document.getElementById("live").textContent=res.ok?["State: "+(v.active?"Streaming":"Idle"),"Uptime: "+(v.uptime_seconds??0)+" s","Queued data: "+((v.buffer_bytes??0)/1048576).toFixed(2)+" MiB","Buffer target: "+(v.target_seconds??0)+" s","Reconnect attempts: "+(v.reconnect_attempts??0),"Reconnects receiving data: "+(v.reconnect_successes??0),"Starvations: "+(v.starvations??0),"Average incoming bitrate: "+(v.average_incoming_mbps??0)+" Mbps","Target delivery bitrate: "+(v.pacing_mbps??0)+" Mbps","Last data: "+(v.seconds_since_data??"N/A")+" s","Upstream status: "+(v.last_upstream_error??(v.active&&v.seconds_since_data>10?"No recent data":"No recorded error")),"Received: "+((v.received_bytes??0)/1048576).toFixed(2)+" MiB","Sent: "+((v.sent_bytes??0)/1048576).toFixed(2)+" MiB","Daily stream usage: "+(v.daily_bytes/1e9).toFixed(3)+" GB","Monthly stream usage: "+(v.monthly_bytes/1e9).toFixed(3)+" GB","Remaining budget: "+(v.remaining_bytes===null?"Unlimited by app":(v.remaining_bytes/1e9).toFixed(3)+" GB"),"Estimated hours at 8 Mbps: "+(v.remaining_bytes===null?"Not limited":(v.remaining_bytes/3.6e9).toFixed(2)),"Peak process memory: "+v.peak_memory_mib+" MiB","Usage resets on service restart; excludes playlist and diagnostic traffic."].join(String.fromCharCode(10)):"Access denied"}catch(e){document.getElementById("live").textContent="Monitoring connection failed"}finally{busy=false}};monitorTimer=setInterval(poll,2000);mb.textContent="Stop monitoring";poll()};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer <small>1.5.1-dev</small></h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 30 seconds or 16 MiB, not playback.</p><h3>Find a channel</h3><input id="query" placeholder="Channel name"><button id="search">Search channels</button><div id="matches" role="status"></div><label for="entry">Entry number</label><input id="entry" type="number" min="1" max="30000" value="1"><button id="sample">Test selected stream</button><pre id="sampleResult" role="status"></pre><h2>Browser playback test</h2><p>Experimental native MPEG-TS playback. Select a channel above. Stops after 60 seconds or 100 MB. Some browsers, including Safari, may require HLS instead.</p><video id="player" controls playsinline preload="none" style="width:100%;background:black"></video><button id="playTest">Play selected channel</button><button id="stopTest">Stop playback</button><pre id="playerStatus" role="status"></pre><h2>Live buffer monitor</h2><canvas id="bufferChart" width="560" height="140" style="width:100%;background:#172630" aria-label="Recent buffer occupancy graph"></canvas><p>Start playback in your IPTV player first. Monitoring does not open another stream.</p><button id="monitor">Start monitoring</button><pre id="live" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?["Data received: "+(v.bytes_received/1048576).toFixed(2)+" MiB","Duration: "+v.sample_seconds+" s","Incoming throughput: "+v.average_mbps+" Mbps","MPEG-TS detected: "+(v.mpeg_ts_detected?"Yes":"No"),"First data: "+(v.first_data_seconds??"Not received")+" s","Longest observed gap: "+v.longest_data_gap_seconds+" s","Gaps of at least one second: "+v.gaps_over_one_second,"Sample ended: "+v.end_reason,"Playback not tested"].join(String.fromCharCode(10)):v.detail}catch(e){d.textContent="Connection failed"}};document.getElementById("search").onclick=async()=>{const d=document.getElementById("matches");d.textContent="Searching...";try{const res=await fetch("/channel-search?q="+encodeURIComponent(document.getElementById("query").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent="";if(!res.ok){d.textContent=v.detail;return}if(!v.items.length){d.textContent="No matches";return}for(const item of v.items){const b=document.createElement("button");b.textContent=item.entry+" — "+item.name;b.style.display="block";b.onclick=()=>{document.getElementById("entry").value=item.entry;document.getElementById("sampleResult").textContent="Selected: "+item.name};d.appendChild(b)}}catch(e){d.textContent="Search failed"}};const video=document.getElementById("player"),ps=document.getElementById("playerStatus");let playTimer=null,playGeneration=0;function stopVideo(message){playGeneration++;clearTimeout(playTimer);video.pause();video.removeAttribute("src");video.load();ps.textContent=message}document.getElementById("stopTest").onclick=()=>stopVideo("Stopped");document.getElementById("playTest").onclick=async()=>{stopVideo("Preparing playback...");const generation=playGeneration;try{const res=await fetch("/browser-ticket?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();if(generation!==playGeneration)return;if(!res.ok){ps.textContent=v.detail;return}video.src="/browser-stream?ticket="+encodeURIComponent(v.ticket);playTimer=setTimeout(()=>stopVideo("60-second test finished"),60000);await video.play()}catch(e){if(generation===playGeneration)stopVideo("Native MPEG-TS playback failed or is unsupported. HLS conversion may be needed.")}};video.addEventListener("playing",()=>{ps.textContent="Playing"});video.addEventListener("waiting",()=>{if(video.hasAttribute("src"))ps.textContent="Buffering..."});video.addEventListener("error",()=>{if(video.hasAttribute("src"))stopVideo("Playback failed: browser format or stream error")});const history=[];function drawBuffer(v){const c=document.getElementById("bufferChart"),ctx=c.getContext("2d");history.push(Math.max(0,Math.min(48,(v.buffer_bytes??0)/1048576)));if(history.length>60)history.shift();ctx.clearRect(0,0,c.width,c.height);ctx.strokeStyle="#8ce0ca";ctx.lineWidth=2;ctx.beginPath();history.forEach((n,i)=>{const x=i*c.width/59,y=c.height-10-n*(c.height-20)/48;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.fillStyle="#eef4f8";ctx.fillText("Queue occupancy (0–48 MiB)",8,14)}let monitorTimer=null;const mb=document.getElementById("monitor");mb.onclick=()=>{if(monitorTimer!==null){clearInterval(monitorTimer);monitorTimer=null;mb.textContent="Start monitoring";return}let busy=false;const poll=async()=>{if(busy)return;busy=true;try{const res=await fetch("/live-metrics",{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();if(res.ok)drawBuffer(v);document.getElementById("live").textContent=res.ok?["State: "+(v.session_state??"Idle"),"Uptime: "+(v.uptime_seconds??0)+" s","Queued data: "+((v.buffer_bytes??0)/1048576).toFixed(2)+" MiB","Buffer target: "+(v.target_seconds??0)+" s","Reconnect attempts: "+(v.reconnect_attempts??0),"Reconnects receiving data: "+(v.reconnect_successes??0),"Starvations: "+(v.starvations??0),"Average incoming bitrate: "+(v.average_incoming_mbps??0)+" Mbps","Target delivery bitrate: "+(v.pacing_mbps??0)+" Mbps","Average outgoing bitrate: "+(v.average_outgoing_mbps??0)+" Mbps","Last successful send: "+(v.seconds_since_sent??"N/A")+" s","End reason: "+(v.end_reason??"N/A"),"Provider cooldown: "+(v.cooldown_seconds??0)+" s","Last data: "+(v.seconds_since_data??"N/A")+" s","Upstream status: "+(v.last_upstream_error??(v.active&&v.seconds_since_data>10?"No recent data":"No recorded error")),"Received: "+((v.received_bytes??0)/1048576).toFixed(2)+" MiB","Sent: "+((v.sent_bytes??0)/1048576).toFixed(2)+" MiB","Daily stream usage: "+(v.daily_bytes/1e9).toFixed(3)+" GB","Monthly stream usage: "+(v.monthly_bytes/1e9).toFixed(3)+" GB","Remaining budget: "+(v.remaining_bytes===null?"Unlimited by app":(v.remaining_bytes/1e9).toFixed(3)+" GB"),"Estimated hours at 8 Mbps: "+(v.remaining_bytes===null?"Not limited":(v.remaining_bytes/3.6e9).toFixed(2)),"Peak process memory: "+v.peak_memory_mib+" MiB","Usage resets on service restart; excludes playlist and diagnostic traffic."].join(String.fromCharCode(10)):"Access denied"}catch(e){document.getElementById("live").textContent="Monitoring connection failed"}finally{busy=false}};monitorTimer=setInterval(poll,2000);mb.textContent="Stop monitoring";poll()};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
@@ -179,8 +204,10 @@ async def stream_response(token, channel, test=False):
     url = channels.get(channel, "") if channel else os.getenv("STREAM_URL", "")
     if urlsplit(url).scheme not in ("http", "https"):
         raise HTTPException(503, "Configure an authorised MPEG-TS stream URL")
+    if time.monotonic() < provider_cooldown_until:
+        raise HTTPException(503, "Upstream cooldown active", headers={"Retry-After": str(max(1, int(provider_cooldown_until-time.monotonic())+1))})
     if lock.locked():
-        raise HTTPException(429, "One viewer supported")
+        raise HTTPException(429, "One viewer supported", headers={"Retry-After":"15"})
     if budget_remaining() == 0:
         raise HTTPException(429, "Streaming data budget exhausted")
     delay = max(5, min(60, int(os.getenv("BUFFER_SECONDS", "15"))))
@@ -194,6 +221,7 @@ async def stream_response(token, channel, test=False):
 
     async def producer():
         nonlocal size, done
+        global provider_cooldown_until
         failures = 0
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=8), follow_redirects=False) as client:
@@ -221,7 +249,12 @@ async def stream_response(token, channel, test=False):
                                     condition.notify_all()
                     except httpx.HTTPStatusError as exc:
                         metrics["last_upstream_error"] = f"HTTP {exc.response.status_code}"
-                        if 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
+                        if exc.response.status_code in (429, 503):
+                            cooldown = retry_delay(exc.response.headers.get("Retry-After"), 60 if exc.response.status_code == 429 else 30)
+                            provider_cooldown_until = time.monotonic() + cooldown
+                            metrics["end_reason"] = f"Upstream HTTP {exc.response.status_code}; cooldown active"
+                            break
+                        if 400 <= exc.response.status_code < 500:
                             break
                     except HTTPException as exc:
                         metrics["last_upstream_error"] = str(exc.detail)
@@ -294,6 +327,7 @@ async def stream_response(token, channel, test=False):
                 record_usage(len(chunk))
                 yield chunk
                 metrics["sent_bytes"] += len(chunk)
+                metrics["last_sent_at"] = time.monotonic()
                 async with condition:
                     if not queue and not done:
                         target = min(60, target + 5)
@@ -318,7 +352,7 @@ async def stream_response(token, channel, test=False):
             pass
         finally:
             await generator.aclose()
-    return StreamingResponse(bounded_output() if test else output(), media_type="video/mp2t", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return TimedStreamingResponse(bounded_output() if test else output(), media_type="video/mp2t", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.post("/diagnostics")
 async def diagnostics(authorization: str = Header(default="")):
@@ -407,10 +441,16 @@ async def live_metrics(authorization: str = Header(default="")):
     result = dict(metrics)
     last_data = result.pop("last_data_at", None)
     result["seconds_since_data"] = round(time.monotonic() - last_data, 2) if last_data is not None else None
+    last_sent = result.pop("last_sent_at", None)
     started = result.pop("started", None)
+    now = time.monotonic()
+    result["seconds_since_sent"] = round(now - last_sent, 2) if last_sent is not None else None
+    result["session_state"] = ("Idle" if not result.get("active") else "Stalled" if now - (last_sent or started or now) > 35 else "Buffering" if last_sent is None else "Reconnecting" if last_data is not None and now - last_data > 10 else "Streaming")
     ended = result.pop("ended", None)
     result["uptime_seconds"] = round((ended if ended is not None else time.monotonic()) - started, 1) if started is not None else 0
     result["average_incoming_mbps"] = round(result.get("received_bytes", 0)*8/max(result["uptime_seconds"], 0.001)/1e6, 2)
+    result["average_outgoing_mbps"] = round(result.get("sent_bytes", 0)*8/max(result["uptime_seconds"], 0.001)/1e6, 2)
+    result["cooldown_seconds"] = max(0, round(provider_cooldown_until-time.monotonic()))
     result.update(usage_snapshot())
     result["remaining_bytes"] = budget_remaining()
     result["peak_memory_mib"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
