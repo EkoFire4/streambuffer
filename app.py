@@ -3,14 +3,18 @@ import os
 import secrets
 import time
 from collections import deque
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urljoin
+import hashlib
+import html
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse, PlainTextResponse
+from fastapi.responses import StreamingResponse, PlainTextResponse, HTMLResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 lock = asyncio.Lock()
 MAX_BYTES = 48 * 1024 * 1024
+channels = {}
+playlist_lock = asyncio.Lock()
 
 def authorize(token):
     expected = os.getenv("ACCESS_TOKEN", "")
@@ -23,18 +27,67 @@ async def health():
 
 @app.get("/")
 async def home():
-    return PlainTextResponse("StreamBuffer prototype. Configure STREAM_URL and ACCESS_TOKEN in Render. Use /playlist.m3u?token=YOUR_TOKEN.")
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent=location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value)};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(r.textContent);</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
     authorize(token)
     base = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000").rstrip("/")
-    return PlainTextResponse("#EXTM3U\n#EXTINF:-1,StreamBuffer\n" + base + "/stream?token=" + quote(token, safe="") + "\n", media_type="audio/x-mpegurl", headers={"Cache-Control":"no-store"})
+    source = os.getenv("STREAM_URL", "")
+    if urlsplit(source).scheme not in ("http", "https"):
+        raise HTTPException(503, "Configure STREAM_URL in Render")
+    async with playlist_lock:
+        new_channels = {}
+        lines = ["#EXTM3U"]
+        if urlsplit(source).path.lower().endswith((".ts", ".mpegts")):
+            entries = [("#EXTINF:-1,StreamBuffer", source)]
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+                    async with client.stream("GET", source) as response:
+                        response.raise_for_status()
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            data.extend(chunk)
+                            if len(data) > 8 * 1024 * 1024:
+                                raise HTTPException(413, "Playlist too large")
+                            if len(data) >= 188 and data[0] == 0x47:
+                                break
+                if data and data[0] == 0x47:
+                    entries = [("#EXTINF:-1,StreamBuffer", source)]
+                else:
+                    raw = data.decode("utf-8-sig", errors="replace")
+                    if not raw.startswith("#EXTM3U") or "#EXT-X-" in raw:
+                        raise HTTPException(415, "Expected an M3U channel list, not HLS")
+                    entries = []
+                    title = "#EXTINF:-1,Channel"
+                    for line in raw.splitlines():
+                        line = line.strip()
+                        if line.startswith("#EXTINF:"):
+                            title = line
+                        elif line and not line.startswith("#"):
+                            url = urljoin(source, line)
+                            if urlsplit(url).scheme in ("http", "https") and not urlsplit(url).path.lower().endswith(".m3u8"):
+                                entries.append((title, url))
+                            title = "#EXTINF:-1,Channel"
+                        if len(entries) >= 10000:
+                            break
+            except httpx.HTTPError:
+                raise HTTPException(502, "Source unavailable")
+        for title, url in entries:
+            key = hashlib.sha256(url.encode()).hexdigest()[:32]
+            new_channels[key] = url
+            lines.extend([title, base + "/stream?channel=" + key + "&token=" + quote(token, safe="")])
+        if not new_channels:
+            raise HTTPException(415, "No supported channels found")
+        channels.clear()
+        channels.update(new_channels)
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="audio/x-mpegurl", headers={"Cache-Control":"no-store"})
 
 @app.get("/stream")
-async def stream(token: str):
+async def stream(token: str, channel: str = ""):
     authorize(token)
-    url = os.getenv("STREAM_URL", "")
+    url = channels.get(channel, "") if channel else os.getenv("STREAM_URL", "")
     if urlsplit(url).scheme not in ("http", "https"):
         raise HTTPException(503, "Configure an authorised MPEG-TS stream URL")
     if lock.locked():
