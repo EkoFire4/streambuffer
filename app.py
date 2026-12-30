@@ -15,6 +15,7 @@ lock = asyncio.Lock()
 MAX_BYTES = 48 * 1024 * 1024
 channels = {}
 playlist_lock = asyncio.Lock()
+cache = {"body": "", "expires": 0, "token": "", "source": ""}
 
 def authorize(token):
     expected = os.getenv("ACCESS_TOKEN", "")
@@ -27,7 +28,7 @@ async def health():
 
 @app.get("/")
 async def home():
-    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent=location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value)};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(r.textContent);document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 8 seconds, not playback.</p><button id="sample">Test first imported stream</button><pre id="sampleResult" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample",{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?JSON.stringify(v,null,2):v.detail}catch(e){d.textContent="Connection failed"}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
@@ -37,6 +38,8 @@ async def playlist(token: str):
     if urlsplit(source).scheme not in ("http", "https"):
         raise HTTPException(503, "Configure STREAM_URL in Render")
     async with playlist_lock:
+        if cache["expires"] > time.monotonic() and cache["token"] == token and cache["source"] == source:
+            return PlainTextResponse(cache["body"], media_type="audio/x-mpegurl", headers={"Cache-Control":"no-store"})
         new_channels = {}
         lines = ["#EXTM3U"]
         if urlsplit(source).path.lower().endswith((".ts", ".mpegts")):
@@ -99,7 +102,9 @@ async def playlist(token: str):
             raise HTTPException(415, "No supported channels found")
         channels.clear()
         channels.update(new_channels)
-    return PlainTextResponse("\n".join(lines) + "\n", media_type="audio/x-mpegurl", headers={"Cache-Control":"no-store"})
+        body = "\n".join(lines) + "\n"
+        cache.update(body=body, expires=time.monotonic()+600, token=token, source=source)
+    return PlainTextResponse(body, media_type="audio/x-mpegurl", headers={"Cache-Control":"no-store"})
 
 @app.get("/stream")
 async def stream(token: str, channel: str = ""):
@@ -168,3 +173,36 @@ async def diagnostics(authorization: str = Header(default="")):
     start = time.monotonic()
     await playlist(token)
     return {"channels": len(channels), "limit_reached": len(channels) >= 30000, "elapsed_ms": round((time.monotonic()-start)*1000), "playback_tested": False}
+
+@app.post("/sample")
+async def sample(authorization: str = Header(default="")):
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(403, "Access token required")
+    token = authorization[7:]
+    authorize(token)
+    await playlist(token)
+    if lock.locked():
+        raise HTTPException(429, "Stream already in use")
+    async with lock:
+        url = next(iter(channels.values()))
+        count = 0
+        prefix = bytearray()
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(8):
+                async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
+                    async with client.stream("GET", url) as response:
+                        response.raise_for_status()
+                        async for chunk in response.aiter_bytes(16384):
+                            count += len(chunk)
+                            if len(prefix) < 1024:
+                                prefix.extend(chunk[:1024-len(prefix)])
+                            if count >= 4*1024*1024:
+                                break
+        except TimeoutError:
+            pass
+        except httpx.HTTPError:
+            raise HTTPException(502, "Sample stream unavailable or redirected")
+        elapsed = max(time.monotonic()-start, 0.001)
+        ts = any(all(prefix[i+j*188] == 71 for j in range(3)) for i in range(min(188,max(0,len(prefix)-376))))
+        return {"bytes_received": count, "sample_seconds": round(elapsed,2), "average_mbps": round(count*8/elapsed/1000000,2), "mpeg_ts_detected": ts, "playback_tested": False}
