@@ -1,0 +1,3 @@
+# StreamBuffer prototype
+
+Single authorised MPEG-TS channel, one viewer, fixed delay, bounded RAM and limited reconnect attempts. Not an HLS proxy or full M3U importer. Fixed delay alone does not guarantee gap-free playback. No transcoding. Do not commit credentials. Deploy using Render Blueprint (render.yaml), select Free, enter STREAM_URL privately, and retrieve generated ACCESS_TOKEN from environment settings. Open /health to check startup, then /playlist.m3u?token=YOUR_TOKEN in player. Treat playlist URL as a password. Free hosting bandwidth and policies must be checked before sustained streaming. No deployment or playback tests have been performed.
