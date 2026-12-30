@@ -5,6 +5,9 @@ import time
 from collections import deque
 from urllib.parse import quote, urlsplit, urljoin
 import hashlib
+import ipaddress
+import socket
+from contextlib import asynccontextmanager
 import html
 import httpx
 from fastapi import FastAPI, HTTPException, Header
@@ -16,6 +19,32 @@ MAX_BYTES = 48 * 1024 * 1024
 channels = {}
 playlist_lock = asyncio.Lock()
 cache = {"body": "", "expires": 0, "token": "", "source": ""}
+
+
+@asynccontextmanager
+async def upstream_stream(client, url):
+    for hop in range(6):
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            raise HTTPException(502, "Unsafe upstream URL")
+        try:
+            addresses = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+                raise HTTPException(502, "Non-public upstream destination blocked")
+        except (OSError, ValueError):
+            raise HTTPException(502, "Upstream DNS validation failed")
+        async with client.stream("GET", url, follow_redirects=False) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location or hop == 5:
+                    raise HTTPException(502, "Invalid redirect or redirect limit exceeded")
+                target = urljoin(url, location)
+                if parsed.scheme == "https" and urlsplit(target).scheme != "https":
+                    raise HTTPException(502, "HTTPS downgrade blocked")
+                url = target
+                continue
+            yield response
+            return
 
 def authorize(token):
     expected = os.getenv("ACCESS_TOKEN", "")
@@ -127,7 +156,7 @@ async def stream(token: str, channel: str = ""):
             async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=15), follow_redirects=False) as client:
                 for attempt in range(4):
                     try:
-                        async with client.stream("GET", url) as response:
+                        async with upstream_stream(client, url) as response:
                             response.raise_for_status()
                             async for chunk in response.aiter_bytes(188 * 64):
                                 async with condition:
@@ -136,7 +165,7 @@ async def stream(token: str, channel: str = ""):
                                     queue.append((time.monotonic(), chunk))
                                     size += len(chunk)
                                     condition.notify_all()
-                    except httpx.HTTPError:
+                    except (httpx.HTTPError, HTTPException):
                         pass
                     await asyncio.sleep(1)
         finally:
@@ -193,7 +222,7 @@ async def sample(authorization: str = Header(default=""), entry: int = 1):
         try:
             async with asyncio.timeout(8):
                 async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
-                    async with client.stream("GET", url) as response:
+                    async with upstream_stream(client, url) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes(16384):
                             count += len(chunk)
@@ -205,7 +234,7 @@ async def sample(authorization: str = Header(default=""), entry: int = 1):
             pass
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            raise HTTPException(502, f"Upstream HTTP {status}: " + ("redirect received; not followed" if 300 <= status < 400 else "provider rejected or could not serve this entry"))
+            raise HTTPException(502, f"Upstream HTTP {status}: " + ("unsupported redirect received" if 300 <= status < 400 else "provider rejected or could not serve this entry"))
         except httpx.RequestError as exc:
             raise HTTPException(502, "Upstream connection error: " + type(exc).__name__)
         elapsed = max(time.monotonic()-start, 0.001)
