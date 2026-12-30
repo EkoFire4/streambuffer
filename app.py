@@ -7,7 +7,7 @@ from urllib.parse import quote, urlsplit, urljoin
 import hashlib
 import html
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import StreamingResponse, PlainTextResponse, HTMLResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -27,7 +27,7 @@ async def health():
 
 @app.get("/")
 async def home():
-    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent=location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value)};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(r.textContent);</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent=location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value)};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(r.textContent);document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
@@ -141,3 +141,13 @@ async def stream(token: str, channel: str = ""):
             lock.release()
 
     return StreamingResponse(output(), media_type="video/mp2t", headers={"Cache-Control":"no-store"})
+
+@app.post("/diagnostics")
+async def diagnostics(authorization: str = Header(default="")):
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(403, "Access token required")
+    token = authorization[7:]
+    authorize(token)
+    start = time.monotonic()
+    await playlist(token)
+    return {"channels": len(channels), "elapsed_ms": round((time.monotonic()-start)*1000), "playback_tested": False}
