@@ -15,6 +15,8 @@ from fastapi.responses import StreamingResponse, PlainTextResponse, HTMLResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 lock = asyncio.Lock()
+metrics = {"active": False}
+
 MAX_BYTES = 48 * 1024 * 1024
 channels = {}
 channel_names = {}
@@ -58,7 +60,7 @@ async def health():
 
 @app.get("/")
 async def home():
-    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer <small>1.0</small></h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 30 seconds or 16 MiB, not playback.</p><h3>Find a channel</h3><input id="query" placeholder="Channel name"><button id="search">Search channels</button><div id="matches" role="status"></div><label for="entry">Entry number</label><input id="entry" type="number" min="1" max="30000" value="1"><button id="sample">Test selected stream</button><pre id="sampleResult" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?["Data received: "+(v.bytes_received/1048576).toFixed(2)+" MiB","Duration: "+v.sample_seconds+" s","Incoming throughput: "+v.average_mbps+" Mbps","MPEG-TS detected: "+(v.mpeg_ts_detected?"Yes":"No"),"First data: "+(v.first_data_seconds??"Not received")+" s","Longest observed gap: "+v.longest_data_gap_seconds+" s","Gaps of at least one second: "+v.gaps_over_one_second,"Sample ended: "+v.end_reason,"Playback not tested"].join(String.fromCharCode(10)):v.detail}catch(e){d.textContent="Connection failed"}};document.getElementById("search").onclick=async()=>{const d=document.getElementById("matches");d.textContent="Searching...";try{const res=await fetch("/channel-search?q="+encodeURIComponent(document.getElementById("query").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent="";if(!res.ok){d.textContent=v.detail;return}if(!v.items.length){d.textContent="No matches";return}for(const item of v.items){const b=document.createElement("button");b.textContent=item.entry+" — "+item.name;b.style.display="block";b.onclick=()=>{document.getElementById("entry").value=item.entry;document.getElementById("sampleResult").textContent="Selected: "+item.name};d.appendChild(b)}}catch(e){d.textContent="Search failed"}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer <small>1.1</small></h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 30 seconds or 16 MiB, not playback.</p><h3>Find a channel</h3><input id="query" placeholder="Channel name"><button id="search">Search channels</button><div id="matches" role="status"></div><label for="entry">Entry number</label><input id="entry" type="number" min="1" max="30000" value="1"><button id="sample">Test selected stream</button><pre id="sampleResult" role="status"></pre><h2>Live buffer monitor</h2><p>Start playback in your IPTV player first. Monitoring does not open another stream.</p><button id="monitor">Start monitoring</button><pre id="live" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?["Data received: "+(v.bytes_received/1048576).toFixed(2)+" MiB","Duration: "+v.sample_seconds+" s","Incoming throughput: "+v.average_mbps+" Mbps","MPEG-TS detected: "+(v.mpeg_ts_detected?"Yes":"No"),"First data: "+(v.first_data_seconds??"Not received")+" s","Longest observed gap: "+v.longest_data_gap_seconds+" s","Gaps of at least one second: "+v.gaps_over_one_second,"Sample ended: "+v.end_reason,"Playback not tested"].join(String.fromCharCode(10)):v.detail}catch(e){d.textContent="Connection failed"}};document.getElementById("search").onclick=async()=>{const d=document.getElementById("matches");d.textContent="Searching...";try{const res=await fetch("/channel-search?q="+encodeURIComponent(document.getElementById("query").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent="";if(!res.ok){d.textContent=v.detail;return}if(!v.items.length){d.textContent="No matches";return}for(const item of v.items){const b=document.createElement("button");b.textContent=item.entry+" — "+item.name;b.style.display="block";b.onclick=()=>{document.getElementById("entry").value=item.entry;document.getElementById("sampleResult").textContent="Selected: "+item.name};d.appendChild(b)}}catch(e){d.textContent="Search failed"}};let monitorTimer=null;const mb=document.getElementById("monitor");mb.onclick=()=>{if(monitorTimer!==null){clearInterval(monitorTimer);monitorTimer=null;mb.textContent="Start monitoring";return}let busy=false;const poll=async()=>{if(busy)return;busy=true;try{const res=await fetch("/live-metrics",{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();document.getElementById("live").textContent=res.ok?["State: "+(v.active?"Streaming":"Idle"),"Uptime: "+(v.uptime_seconds??0)+" s","Queued data: "+((v.buffer_bytes??0)/1048576).toFixed(2)+" MiB","Buffer target: "+(v.target_seconds??0)+" s","Reconnect attempts: "+(v.reconnect_attempts??0),"Reconnects receiving data: "+(v.reconnect_successes??0),"Starvations: "+(v.starvations??0),"Received: "+((v.received_bytes??0)/1048576).toFixed(2)+" MiB","Sent: "+((v.sent_bytes??0)/1048576).toFixed(2)+" MiB"].join(String.fromCharCode(10)):"Access denied"}catch(e){document.getElementById("live").textContent="Monitoring connection failed"}finally{busy=false}};monitorTimer=setInterval(poll,2000);mb.textContent="Stop monitoring";poll()};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
@@ -150,6 +152,8 @@ async def stream(token: str, channel: str = ""):
         raise HTTPException(429, "One viewer supported")
     delay = max(5, min(30, int(os.getenv("BUFFER_SECONDS", "15"))))
     await lock.acquire()
+    metrics.clear()
+    metrics.update(active=True, started=time.monotonic(), buffer_bytes=0, target_seconds=delay, reconnect_attempts=0, reconnect_successes=0, starvations=0, received_bytes=0, sent_bytes=0)
     queue = deque()
     size = 0
     done = False
@@ -162,14 +166,21 @@ async def stream(token: str, channel: str = ""):
             async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=8), follow_redirects=False) as client:
                 while failures < 4:
                     started = time.monotonic()
+                    first_chunk = True
                     try:
                         async with upstream_stream(client, url) as response:
                             response.raise_for_status()
                             async for chunk in response.aiter_bytes(188 * 64):
+                                if first_chunk:
+                                    if metrics["reconnect_attempts"]:
+                                        metrics["reconnect_successes"] += 1
+                                    first_chunk = False
+                                metrics["received_bytes"] += len(chunk)
                                 async with condition:
                                     await condition.wait_for(lambda: size + len(chunk) <= MAX_BYTES)
                                     queue.append((time.monotonic(), chunk))
                                     size += len(chunk)
+                                    metrics["buffer_bytes"] = size
                                     condition.notify_all()
                     except httpx.HTTPStatusError as exc:
                         if 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
@@ -183,6 +194,7 @@ async def stream(token: str, channel: str = ""):
                     failures += 1
                     if failures < 4:
                         await asyncio.sleep(min(8, 2 ** (failures - 1)))
+                        metrics["reconnect_attempts"] += 1
         finally:
             async with condition:
                 done = True
@@ -204,16 +216,21 @@ async def stream(token: str, channel: str = ""):
                         buffering = False
                     stamp, chunk = queue.popleft()
                     size -= len(chunk)
+                    metrics["buffer_bytes"] = size
                     condition.notify_all()
                 await asyncio.sleep(max(0, stamp + target - time.monotonic()))
                 yield chunk
+                metrics["sent_bytes"] += len(chunk)
                 async with condition:
                     if not queue and not done:
                         target = min(30, target + 5)
+                        metrics["starvations"] += 1
+                        metrics["target_seconds"] = target
                         buffering = True
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            metrics.update(active=False, buffer_bytes=0, ended=time.monotonic())
             lock.release()
 
     return StreamingResponse(output(), media_type="video/mp2t", headers={"Cache-Control":"no-store"})
@@ -296,3 +313,14 @@ async def channel_search(q: str = "", authorization: str = Header(default="")):
             if len(items) >= 50:
                 break
     return {"items": items}
+
+@app.post("/live-metrics")
+async def live_metrics(authorization: str = Header(default="")):
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(403, "Access token required")
+    authorize(authorization[7:])
+    result = dict(metrics)
+    started = result.pop("started", None)
+    ended = result.pop("ended", None)
+    result["uptime_seconds"] = round((ended if ended is not None else time.monotonic()) - started, 1) if started is not None else 0
+    return result
