@@ -200,6 +200,7 @@ async def stream_response(token, channel, test=False):
                 while failures < 4:
                     started = time.monotonic()
                     first_chunk = True
+                    received_this_attempt = 0
                     try:
                         async with upstream_stream(client, url) as response:
                             response.raise_for_status()
@@ -208,6 +209,7 @@ async def stream_response(token, channel, test=False):
                                     if metrics["reconnect_attempts"]:
                                         metrics["reconnect_successes"] += 1
                                     first_chunk = False
+                                received_this_attempt += len(chunk)
                                 metrics["received_bytes"] += len(chunk)
                                 metrics["last_data_at"] = time.monotonic()
                                 async with condition:
@@ -223,7 +225,7 @@ async def stream_response(token, channel, test=False):
                         break
                     except httpx.RequestError:
                         pass
-                    if time.monotonic() - started >= 30:
+                    if received_this_attempt > 0 and time.monotonic() - started >= 30:
                         failures = 0
                     failures += 1
                     if failures < 4:
@@ -239,6 +241,7 @@ async def stream_response(token, channel, test=False):
         task = asyncio.create_task(producer())
         target = delay
         buffering = True
+        last_starvation = time.monotonic()
         try:
             while True:
                 async with condition:
@@ -259,6 +262,10 @@ async def stream_response(token, channel, test=False):
                     size -= len(chunk)
                     metrics["buffer_bytes"] = size
                     condition.notify_all()
+                if time.monotonic() - last_starvation >= 120 and target > delay:
+                    target = max(delay, target - 1)
+                    metrics["target_seconds"] = target
+                    last_starvation = time.monotonic()
                 await asyncio.sleep(max(0, stamp + target - time.monotonic()))
                 if test and (time.monotonic() - metrics["started"] >= 60 or metrics["sent_bytes"] + len(chunk) > 100_000_000):
                     metrics["end_reason"] = "Browser test limit reached"
@@ -273,6 +280,7 @@ async def stream_response(token, channel, test=False):
                 async with condition:
                     if not queue and not done:
                         target = min(30, target + 5)
+                        last_starvation = time.monotonic()
                         metrics["starvations"] += 1
                         metrics["target_seconds"] = target
                         buffering = True
