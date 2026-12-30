@@ -27,7 +27,7 @@ async def health():
 
 @app.get("/")
 async def home():
-    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent=location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value)};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(r.textContent);document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent=location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value)};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(r.textContent);document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
@@ -46,32 +46,49 @@ async def playlist(token: str):
                 async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
                     async with client.stream("GET", source) as response:
                         response.raise_for_status()
-                        data = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            data.extend(chunk)
-                            if len(data) > 8 * 1024 * 1024:
-                                raise HTTPException(413, "Playlist too large")
-                            if len(data) >= 188 and data[0] == 0x47:
+                        entries = []
+                        title = "#EXTINF:-1,Channel"
+                        total = 0
+                        first = True
+                        pending = b""
+                        async for chunk in response.aiter_bytes(65536):
+                            total += len(chunk)
+                            if total > 128 * 1024 * 1024:
+                                raise HTTPException(413, "Source exceeds 128 MB safety limit")
+                            pending += chunk
+                            if first and len(pending) >= 188 and pending[0] == 0x47:
+                                entries = [("#EXTINF:-1,StreamBuffer", source)]
+                                first = False
                                 break
-                if data and data[0] == 0x47:
-                    entries = [("#EXTINF:-1,StreamBuffer", source)]
-                else:
-                    raw = data.decode("utf-8-sig", errors="replace")
-                    if not raw.startswith("#EXTM3U") or "#EXT-X-" in raw:
-                        raise HTTPException(415, "Expected an M3U channel list, not HLS")
-                    entries = []
-                    title = "#EXTINF:-1,Channel"
-                    for line in raw.splitlines():
-                        line = line.strip()
-                        if line.startswith("#EXTINF:"):
-                            title = line
-                        elif line and not line.startswith("#"):
-                            url = urljoin(source, line)
-                            if urlsplit(url).scheme in ("http", "https") and not urlsplit(url).path.lower().endswith(".m3u8"):
-                                entries.append((title, url))
-                            title = "#EXTINF:-1,Channel"
-                        if len(entries) >= 10000:
-                            break
+                            parts = pending.split(b"\n")
+                            pending = parts.pop()
+                            if len(pending) > 65536:
+                                raise HTTPException(415, "Invalid playlist line")
+                            for part in parts:
+                                line = part.decode("utf-8-sig", errors="replace").strip()
+                                if first:
+                                    if not line.startswith("#EXTM3U"):
+                                        raise HTTPException(415, "Expected M3U playlist")
+                                    first = False
+                                if line.startswith("#EXT-X-"):
+                                    raise HTTPException(415, "HLS not supported")
+                                if line.startswith("#EXTINF:"):
+                                    title = line[:2048]
+                                elif line and not line.startswith("#"):
+                                    url = urljoin(source, line)
+                                    if urlsplit(url).scheme in ("http", "https") and not urlsplit(url).path.lower().endswith(".m3u8"):
+                                        entries.append((title, url))
+                                    title = "#EXTINF:-1,Channel"
+                                if len(entries) >= 30000:
+                                    break
+                            if len(entries) >= 30000:
+                                break
+                        if pending and len(entries) < 30000 and not first and not pending.startswith(b"#"):
+                            line = pending.decode("utf-8", errors="replace").strip()
+                            if line and not line.startswith("#") and not entries == [("#EXTINF:-1,StreamBuffer", source)]:
+                                url = urljoin(source, line)
+                                if urlsplit(url).scheme in ("http", "https") and not urlsplit(url).path.lower().endswith(".m3u8"):
+                                    entries.append((title, url))
             except httpx.HTTPError:
                 raise HTTPException(502, "Source unavailable")
         for title, url in entries:
@@ -150,4 +167,4 @@ async def diagnostics(authorization: str = Header(default="")):
     authorize(token)
     start = time.monotonic()
     await playlist(token)
-    return {"channels": len(channels), "elapsed_ms": round((time.monotonic()-start)*1000), "playback_tested": False}
+    return {"channels": len(channels), "limit_reached": len(channels) >= 30000, "elapsed_ms": round((time.monotonic()-start)*1000), "playback_tested": False}
