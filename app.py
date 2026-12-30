@@ -57,7 +57,7 @@ async def health():
 
 @app.get("/")
 async def home():
-    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 8 seconds, not playback.</p><label for="entry">Entry number</label><input id="entry" type="number" min="1" max="30000" value="1"><button id="sample">Test selected stream</button><pre id="sampleResult" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?JSON.stringify(v,null,2):v.detail}catch(e){d.textContent="Connection failed"}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    return HTMLResponse("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>StreamBuffer</title><style>body{font:16px system-ui;background:#101820;color:#eef4f8;max-width:600px;margin:48px auto;padding:20px}input,button{font:inherit;padding:12px;margin:8px 0;max-width:100%;box-sizing:border-box}input{width:100%}a{color:#8ce0ca}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>StreamBuffer</h1><p>Private MPEG-TS playlist gateway</p><p>Set STREAM_URL to your authorised M3U playlist or channel in Render Environment. Use your access token below to generate a player URL.</p><input id="token" type="password" placeholder="Access token" autocomplete="off"><button id="generate">Generate playlist URL</button><pre id="result"></pre><button id="copy">Copy URL</button><hr><h2>Playlist diagnostics</h2><button id="diagnose">Test playlist connection</button><pre id="diagnostic" role="status"></pre><h2>Stream sample</h2><p>Tests incoming data for up to 30 seconds or 16 MiB, not playback.</p><label for="entry">Entry number</label><input id="entry" type="number" min="1" max="30000" value="1"><button id="sample">Test selected stream</button><pre id="sampleResult" role="status"></pre><script>const t=document.getElementById('token'),r=document.getElementById('result');document.getElementById('generate').onclick=()=>{r.textContent='Private playlist URL ready to copy'};document.getElementById('copy').onclick=()=>navigator.clipboard.writeText(location.origin+'/playlist.m3u?token='+encodeURIComponent(t.value));document.getElementById('diagnose').onclick=async()=>{const d=document.getElementById('diagnostic');d.textContent='Checking playlist...';try{const res=await fetch('/diagnostics',{method:'POST',headers:{Authorization:'Bearer '+t.value}});const data=await res.json();d.textContent=res.ok?'Playlist reachable. Supported entries: '+data.channels+' | Import time: '+data.elapsed_ms+' ms. '+(data.limit_reached?'30,000 entry limit reached. ':'')+'Playback not tested.':(typeof data.detail==='string'?data.detail:'Check your token and source configuration.')}catch(e){d.textContent='Connection failed. Try again.'}};document.getElementById("sample").onclick=async()=>{const d=document.getElementById("sampleResult");d.textContent="Testing incoming data...";try{const res=await fetch("/sample?entry="+encodeURIComponent(document.getElementById("entry").value),{method:"POST",headers:{Authorization:"Bearer "+t.value}});const v=await res.json();d.textContent=res.ok?JSON.stringify(v,null,2):v.detail}catch(e){d.textContent="Connection failed"}};</script>""", headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
 
 @app.get("/playlist.m3u")
 async def playlist(token: str):
@@ -143,7 +143,7 @@ async def stream(token: str, channel: str = ""):
         raise HTTPException(503, "Configure an authorised MPEG-TS stream URL")
     if lock.locked():
         raise HTTPException(429, "One viewer supported")
-    delay = max(5, min(60, int(os.getenv("BUFFER_SECONDS", "15"))))
+    delay = max(5, min(30, int(os.getenv("BUFFER_SECONDS", "15"))))
     await lock.acquire()
     queue = deque()
     size = 0
@@ -152,22 +152,32 @@ async def stream(token: str, channel: str = ""):
 
     async def producer():
         nonlocal size, done
+        failures = 0
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=15), follow_redirects=False) as client:
-                for attempt in range(4):
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=8), follow_redirects=False) as client:
+                while failures < 4:
+                    started = time.monotonic()
                     try:
                         async with upstream_stream(client, url) as response:
                             response.raise_for_status()
                             async for chunk in response.aiter_bytes(188 * 64):
                                 async with condition:
-                                    if size + len(chunk) > MAX_BYTES:
-                                        return
+                                    await condition.wait_for(lambda: size + len(chunk) <= MAX_BYTES)
                                     queue.append((time.monotonic(), chunk))
                                     size += len(chunk)
                                     condition.notify_all()
-                    except (httpx.HTTPError, HTTPException):
+                    except httpx.HTTPStatusError as exc:
+                        if 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
+                            break
+                    except HTTPException:
+                        break
+                    except httpx.RequestError:
                         pass
-                    await asyncio.sleep(1)
+                    if time.monotonic() - started >= 30:
+                        failures = 0
+                    failures += 1
+                    if failures < 4:
+                        await asyncio.sleep(min(8, 2 ** (failures - 1)))
         finally:
             async with condition:
                 done = True
@@ -176,16 +186,26 @@ async def stream(token: str, channel: str = ""):
     async def output():
         nonlocal size
         task = asyncio.create_task(producer())
+        target = delay
+        buffering = True
         try:
             while True:
                 async with condition:
                     await condition.wait_for(lambda: queue or done)
                     if not queue:
                         break
+                    if buffering:
+                        await condition.wait_for(lambda: done or size >= MAX_BYTES * 0.8 or (queue and queue[-1][0] - queue[0][0] >= target))
+                        buffering = False
                     stamp, chunk = queue.popleft()
                     size -= len(chunk)
-                await asyncio.sleep(max(0, stamp + delay - time.monotonic()))
+                    condition.notify_all()
+                await asyncio.sleep(max(0, stamp + target - time.monotonic()))
                 yield chunk
+                async with condition:
+                    if not queue and not done:
+                        target = min(30, target + 5)
+                        buffering = True
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -219,16 +239,28 @@ async def sample(authorization: str = Header(default=""), entry: int = 1):
         count = 0
         prefix = bytearray()
         start = time.monotonic()
+        last = start
+        longest_gap = 0.0
+        gaps = 0
+        first_byte = None
         try:
-            async with asyncio.timeout(8):
-                async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
+            async with asyncio.timeout(30):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(8, read=10), follow_redirects=False) as client:
                     async with upstream_stream(client, url) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes(16384):
+                            now = time.monotonic()
+                            if first_byte is None:
+                                first_byte = now - start
+                            else:
+                                gap = now - last
+                                longest_gap = max(longest_gap, gap)
+                                gaps += int(gap >= 1)
+                            last = now
                             count += len(chunk)
                             if len(prefix) < 1024:
                                 prefix.extend(chunk[:1024-len(prefix)])
-                            if count >= 4*1024*1024:
+                            if count >= 16*1024*1024:
                                 break
         except TimeoutError:
             pass
@@ -239,4 +271,4 @@ async def sample(authorization: str = Header(default=""), entry: int = 1):
             raise HTTPException(502, "Upstream connection error: " + type(exc).__name__)
         elapsed = max(time.monotonic()-start, 0.001)
         ts = any(all(prefix[i+j*188] == 71 for j in range(3)) for i in range(min(188,max(0,len(prefix)-376))))
-        return {"bytes_received": count, "sample_seconds": round(elapsed,2), "average_mbps": round(count*8/elapsed/1000000,2), "mpeg_ts_detected": ts, "playback_tested": False}
+        return {"bytes_received": count, "sample_seconds": round(elapsed,2), "average_mbps": round(count*8/elapsed/1000000,2), "mpeg_ts_detected": ts, "first_data_seconds": round(first_byte, 2) if first_byte is not None else None, "longest_data_gap_seconds": round(longest_gap, 2), "gaps_over_one_second": gaps, "playback_tested": False}
